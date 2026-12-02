@@ -1,0 +1,80 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Cache do Gradle (dependências + wrapper). Reduz muito as requisições ao Maven.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-read-only: false
+
+      - name: Preparar Android SDK 35
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;34.0.0" > /dev/null || true
+
+      - name: Localizar o projeto (ZIP ou pastas)
+        id: loc
+        run: |
+          set -e
+          ZIP=""
+          if [ -f projeto.zip ]; then ZIP="projeto.zip"
+          else ZIP=$(ls *.zip 2>/dev/null | tail -n1 || true); fi
+          if [ -n "$ZIP" ]; then
+            echo "Usando ZIP: $ZIP"
+            mkdir -p /tmp/proj
+            unzip -q -o "$ZIP" -d /tmp/proj
+            DIR=$(dirname "$(find /tmp/proj -name settings.gradle.kts | head -n1)")
+          elif [ -f settings.gradle.kts ]; then
+            DIR="."
+          else
+            echo "Nenhum projeto encontrado (envie o ZIP ou os arquivos)"; exit 1
+          fi
+          echo "Projeto em: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Compilar APK (com repetição automática)
+        working-directory: ${{ steps.loc.outputs.dir }}
+        run: |
+          ok=0
+          for i in 1 2 3 4 5; do
+            echo "=== Tentativa $i de 5 ==="
+            if gradle assembleDebug --no-daemon --stacktrace \
+                -Dorg.gradle.internal.http.connectionTimeout=120000 \
+                -Dorg.gradle.internal.http.socketTimeout=120000 \
+                -Dorg.gradle.internal.repository.max.retries=10 \
+                -Dorg.gradle.internal.repository.initial.backoff=2000; then
+              ok=1; break
+            fi
+            echo "Falhou. Aguardando antes de tentar de novo (limite de requisições)..."
+            sleep $((i * 60))
+          done
+          [ "$ok" = "1" ] || { echo "Todas as tentativas falharam"; exit 1; }
+
+      - name: Reunir APK
+        run: |
+          mkdir -p out
+          cp "${{ steps.loc.outputs.dir }}"/app/build/outputs/apk/debug/*.apk out/GamepadEFootball.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GamepadEFootball-APK
+          path: out/GamepadEFootball.apk
